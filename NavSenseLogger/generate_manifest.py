@@ -266,8 +266,8 @@ def scan_imu(session: Path, session_info: dict):
             jitter_us = statistics.pstdev(d) / 1e3
             period = statistics.median(d)
             off = period % 500_000                       # distance from a multiple of 0.5 ms
-            round_period = min(off, 500_000 - off) < 20_000
-            if jitter_us < 5 and round_period:
+            round_period = min(off, 500_000 - off) < 2_000     # was 20_000
+            if jitter_us < 1 and round_period:                 # was: jitter_us < 5 and round_period
                 verdict = "fake"
                 reasons.append(f"gyro timestamps perfectly regular at a round {period/1e6:.3f} ms period")
             elif jitter_us < 5:

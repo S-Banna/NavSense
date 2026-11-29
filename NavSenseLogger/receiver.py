@@ -95,12 +95,13 @@ def med(d):
     return f"{sorted(d)[len(d) // 2]:5.1f}" if d else "  n/a"
 
 def regular_clock_looks_fake(period_ns, jitter_us):
-    """Near-zero jitter alone is NOT proof of a fake gyro: some sensor hubs stamp from a fixed hardware
-    clock (e.g. TECNO CLA6: 4.3575 ms, real data). A software timer sits on a round period (10.000 ms, 5.000 ms...)."""
-    if jitter_us >= 5:
+    """Software-synthesised stamps sit on the nominal period to within ~1 us with ~0 jitter. A real sensor hub
+    stamps from the sensor's own oscillator, which is 0.1-1 % off nominal even though the jitter is tiny
+    (Infinix X678B: 5.013 ms vs 5.000 ms; TECNO CLA6: 4.3575 ms). So: round to within 2 us AND jitter < 1 us."""
+    if jitter_us >= 1.0:
         return False
     off = period_ns % 500_000                      # distance from a multiple of 0.5 ms
-    return min(off, 500_000 - off) < 20_000
+    return min(off, 500_000 - off) < 2_000
 
 def r_body_cam(sensor_orientation, applied_cw):
     """Rotation of the (OpenCV-convention) camera frame of the SAVED image, expressed in the Android
@@ -238,7 +239,7 @@ def export_euroc(sdir, timeshift_ms=0.0, static_seconds=0.0, noise_scale=5.0):
             say("    - " + pr)
         say("    Visual-inertial ORB-SLAM3 cannot work with this IMU. Use monocular (no IMU) mode, or another phone / an external IMU.")
     else:
-        say(f"gyro sanity: OK (timestamp jitter {jitter_us:.0f} us)")
+        say(f"gyro sanity: OK (period {period_ns / 1e6:.4f} ms, jitter {jitter_us:.2f} us)")
     if timeshift_ms:
         say(f"applied camera-IMU timeshift {timeshift_ms:+.2f} ms (IMU stamps moved by {-timeshift_ms:+.2f} ms)")
     else:
