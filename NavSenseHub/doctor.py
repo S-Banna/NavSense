@@ -362,8 +362,8 @@ def evaluate_da3_probe(i, c, rep, G, gate, secs):
 
 
 # ----------------------------------------------------------------------------------------------- ROS 2
-ROS_PKGS_REQUIRED = ["rtabmap_launch", "rtabmap_slam", "rtabmap_odom", "rtabmap_viz", "navsense_bridge"]
-ROS_PKGS_OPTIONAL = ["teleop_twist_keyboard", "camera_calibration", "rqt_image_view", "robot_localization"]
+ROS_PKGS_REQUIRED = ["rtabmap_launch", "rtabmap_slam", "rtabmap_odom", "navsense_bridge"]
+ROS_PKGS_OPTIONAL = ["teleop_twist_keyboard", "camera_calibration", "rqt_image_view", "robot_localization", "rtabmap_viz"]
 ROS_PKGS_NAV2 = ["nav2_bringup", "nav2_map_server"]
 
 ROS_SCRIPT = r'''
@@ -375,6 +375,7 @@ echo "@@ros2=$(command -v ros2)"
 if [ -f @WS@/install/setup.bash ]; then echo "@@ws=1"; source @WS@/install/setup.bash >/dev/null 2>&1; else echo "@@ws=0"; fi
 for p in @PKGS@; do echo "@@pkg:$p=$(ros2 pkg prefix $p 2>/dev/null | head -1)"; done
 echo "@@exe=$(ros2 pkg executables navsense_bridge 2>/dev/null | tr '\n' ',')"
+echo "@@viewer=$(command -v rtabmap-databaseViewer)"
 echo "@@pydeps=$(python3 - <<'PY'
 import importlib
 out = []
@@ -441,7 +442,7 @@ def check_ros2(cfg, rep):
         rep.add(G, "ros2 command", FAIL, "ros2 not on PATH after sourcing setup.bash", gates=base)
         return
 
-    rtab = ["rtabmap_launch", "rtabmap_slam", "rtabmap_odom", "rtabmap_viz"]
+    rtab = ["rtabmap_launch", "rtabmap_slam", "rtabmap_odom"]
     miss = [p for p in rtab if not f.get(f"pkg:{p}")]
     rep.add(G, "RTAB-Map packages", FAIL if miss else OK, ("missing: " + ", ".join(miss)) if miss else "rtabmap_ros present",
             fix="sudo apt install ros-jazzy-rtabmap-ros" if miss else "", gates=["rtabmap_offline", "rtabmap_live"])
@@ -454,6 +455,14 @@ def check_ros2(cfg, rep):
         has = f.get("pkg:navsense_bridge") and re.search(rf"\b{exe}\b", exes)
         rep.add(G, f"navsense_bridge '{exe}'", OK if has else FAIL, "installed" if has else "not found",
                 fix="" if has else "extract the latest navsense_bridge.tar.gz into ~/navsense_ws/src and colcon build", gates=[stg])
+    here = os.path.dirname(os.path.abspath(__file__))
+    for fn in ("run_rtabmap.py", "run_rtabmap_offline.sh"):
+        p = os.path.join(here, fn)
+        ok = os.path.isfile(p)
+        rep.add(G, f"hub runner {fn}", OK if ok else FAIL, p, fix="" if ok else "copy it next to doctor.py",
+                gates=[] if ok else ["rtabmap_offline"])
+    rep.add(G, "rtabmap-databaseViewer", OK if f.get("viewer") else WARN,
+            f.get("viewer") or "not on PATH (the hub's Viewer button needs it)", fix="sudo apt install ros-jazzy-rtabmap")
     deps = dict(kv.split("=", 1) for kv in f.get("pydeps", "").split(";") if "=" in kv)
     for mod, stg, why in (("av", "live_ingest", "the bridge decodes the phone's H.264 with PyAV"),
                           ("cv2", "rtabmap_offline", "the replay node uses OpenCV"),

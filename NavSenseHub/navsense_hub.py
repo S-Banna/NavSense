@@ -83,6 +83,7 @@ class Config:
         self.vlm_script = find_script("vlm_openclip.py", vlm.get("run_script") or None)
         self.vlm_python = vlm.get("python") or sys.executable
         self.caps = HERE / "capabilities.json"
+        self.rtabmap_script = find_script("run_rtabmap.py", hub.get("run_rtabmap"))
 
     def describe(self):
         def item(p):
@@ -97,6 +98,7 @@ class Config:
             "da3_python": item(self.da3_python) if self.da3_python != sys.executable else {"path": self.da3_python, "exists": True},
             "vlm_script": item(self.vlm_script),
             "vlm_python": item(self.vlm_python) if self.vlm_python != sys.executable else {"path": self.vlm_python, "exists": True},
+            "rtabmap_runner": item(self.rtabmap_script)
         }
 
 
@@ -127,6 +129,9 @@ def session_info(sdir: Path) -> dict:
     vlm = stages.get("vlm") or {}
     src = str(meta.get("intrinsics_source", ""))
     cal_status = cam.get("status")
+    rt = stages.get("rtabmap_offline") or {}
+    db = sdir / "slam" / "rtabmap" / "map.db"
+    db_ok = db.is_file()
     return {
         "id": sdir.name,
         "label": (m or {}).get("label", ""),
@@ -145,6 +150,8 @@ def session_info(sdir: Path) -> dict:
         "da3_error": da3.get("error"),
         "orbslam3_status": (stages.get("orbslam3") or {}).get("status"),
         "vlm_status": vlm.get("status"),
+        "rtabmap_status": rt.get("status"), "rtabmap_error": rt.get("error"),
+        "rtabmap_db": db_ok, "rtabmap_db_mb": round(db.stat().st_size / 2**20, 1) if db_ok else 0,
     }
 
 
@@ -203,7 +210,7 @@ class Jobs:
         self.proc = None
         self.cancel_requested = False
 
-    def start(self, title, action, session: Path | None, steps, ok_rcs=(0,)):
+    def start(self, title, action, session: Path | None, steps, ok_rcs=(0,), stop_cmd=None):
         with self.lock:
             if self.status == "running":
                 raise Busy(f"a job is already running: {self.title}")
@@ -213,6 +220,7 @@ class Jobs:
             self.lines, self.dropped, self.progress = [], 0, None
             self.started, self.finished, self.rc = time.time(), None, None
             self.cancel_requested = False
+            self.stop_cmd = stop_cmd
         threading.Thread(target=self._worker, args=(steps, ok_rcs), daemon=True).start()
 
     def log(self, line: str):
@@ -261,7 +269,22 @@ class Jobs:
     def cancel(self):
         self.cancel_requested = True
         p = self.proc
-        if p and p.poll() is None:
+        if not (p and p.poll() is None):
+            return
+        if getattr(self, "stop_cmd", None):
+            self.log("=== cancel: asking the job to stop cleanly (the map is written on shutdown)...")
+            try:
+                subprocess.run(self.stop_cmd, capture_output=True, timeout=20)
+            except Exception as e:  # noqa: BLE001
+                self.log(f"graceful stop failed: {e}")
+            t = threading.Timer(90, self._force_kill, args=(p,))
+            t.daemon = True
+            t.start()
+            return
+        self._force_kill(p)
+
+    def _force_kill(self, p):
+        if p.poll() is None:
             if os.name == "nt":
                 subprocess.run(["taskkill", "/PID", str(p.pid), "/T", "/F"], capture_output=True)
             else:
@@ -361,9 +384,39 @@ def start_action(cfg: Config, jobs: Jobs, action: str, sid: str | None):
             subprocess.Popen(["open", str(target)])
         else:
             subprocess.Popen(["xdg-open", str(target)])
+    elif action == "rtabmap":
+        jobs.start(f"RTAB-Map: {s.name}", action, s, build_rtabmap_steps(cfg, s),
+                stop_cmd=rtabmap_cmd(cfg, s, "--stop"))
+    elif action == "rtabmap_viewer":
+        subprocess.Popen(rtabmap_cmd(cfg, s, "--viewer"))
+    elif action in ("open_folder", "open_depth", "open_rtabmap"):
+        target = {"open_depth": s / "depth", "open_rtabmap": s / "slam" / "rtabmap"}.get(action, s)
     else:
         raise ValueError(f"unknown action: {action}")
 
+def rtabmap_readiness(cfg: Config):
+    caps = read_json(cfg.caps) or {}
+    return (caps.get("stages") or {}).get(
+        "rtabmap_offline", {"ready": None, "blocked_by": ["Run doctor to check ROS 2 / RTAB-Map"]})
+
+
+def rtabmap_cmd(cfg: Config, session: Path, *flags):
+    cmd = [sys.executable, str(cfg.rtabmap_script), "--session", str(session), *flags]
+    if cfg.cfg_path:
+        cmd += ["--config", str(cfg.cfg_path)]
+    return cmd
+
+
+def build_rtabmap_steps(cfg: Config, session: Path):
+    if not cfg.rtabmap_script.is_file():
+        raise FileNotFoundError(f"RTAB-Map runner not found: {cfg.rtabmap_script}")
+    if rtabmap_readiness(cfg).get("ready") is not True:
+        raise ValueError("ROS 2 / RTAB-Map not ready. Run doctor and check its report.")
+    frames = count_files(session / "mav0" / "cam0" / "data", IMG_EXTS)
+    depth = count_files(session / "depth", {".png"})
+    if frames == 0 or depth < frames:
+        raise ValueError(f"depth incomplete ({depth}/{frames}). Run DA3 first.")
+    return [("5. RTAB-Map offline map", rtabmap_cmd(cfg, session), HERE)]
 
 # ====================================================================================== http
 def make_handler(cfg: Config, jobs: Jobs):
@@ -394,7 +447,8 @@ def make_handler(cfg: Config, jobs: Jobs):
                 self._json({"config": cfg.describe(), "sessions": list_sessions(cfg), "doctor": caps,
                             "doctor_age_s": (time.time() - cfg.caps.stat().st_mtime) if cfg.caps.is_file() else None,
                             "orbslam3_implemented": ORBSLAM3_IMPLEMENTED,
-                            "orbslam3_readiness": orbslam3_readiness(cfg)})
+                            "orbslam3_readiness": orbslam3_readiness(cfg),
+                            "rtabmap_readiness": rtabmap_readiness(cfg)})
             elif u.path == "/api/job":
                 start = int(parse_qs(u.query).get("from", ["0"])[0] or 0)
                 self._json(jobs.snapshot(start))
@@ -459,11 +513,11 @@ pre{margin:0;background:#0b0e12;color:#d7dde4;padding:10px;border-radius:6px;max
 <main>
 <div class="card"><h2>This machine (doctor)</h2><div id="stages" class="stages"></div><div id="cfgwarn" class="small" style="margin-top:8px"></div></div>
 <div class="card"><h2>Sessions <span class="mut small" id="sessDir"></span></h2>
-<table><thead><tr><th>Session</th><th>Recorded</th><th>1 &middot; Manifest</th><th>2 &middot; Calibration</th><th>3 &middot; Depth (DA3)</th><th>ORB-SLAM3</th><th>VLM (OpenCLIP)</th></tr></thead><tbody id="rows"></tbody></table>
+<table><thead><tr><th>Session</th><th>Recorded</th><th>1 &middot; Manifest</th><th>2 &middot; Calibration</th><th>3 &middot; Depth (DA3)</th><th>ORB-SLAM3</th><th>RTAB-Map</th><th>VLM (OpenCLIP)</th></tr></thead><tbody id="rows"></tbody></table>
 <div id="empty" class="mut" hidden>No session folders found.</div></div>
 <div class="card"><h2>Job output <span id="jobTitle" class="mut"></span> <button id="cancelBtn" hidden>Cancel</button></h2>
 <div class="bar"><div id="prog"></div></div><pre id="log">Nothing run yet.</pre></div>
-<div class="small mut">Not wired into the hub yet: RTAB-Map (WSL2), live ingest, Nav2, VLM. Use the commands in PROJECT_SUMMARY.md for those.</div>
+<div class="small mut">Not wired into the hub yet: live ingest, Nav2. Use the commands in PROJECT_SUMMARY.md for those.</div>
 </main>
 <script>
 const $=s=>document.querySelector(s);
@@ -525,6 +579,19 @@ function render(){
     const vlmWhy=!s.has_manifest?'Generate the manifest first':(!hasF?'no frames':'');
     const vlmBtn = btn('Run VLM', 'vlm', s.id, {dis:!!vlmWhy, why:vlmWhy});
 
+    const rtR=[],rr=state.rtabmap_readiness||{};
+    if(rr.ready!==true)rtR.push(...(rr.blocked_by||['Run doctor to check ROS 2 / RTAB-Map']));
+    if(!s.manifest_ok)rtR.push('Manifest missing or unreadable');
+    if(!hasF)rtR.push('RGB frames missing');
+    if(s.depth_count<s.frames||s.depth_count===0)rtR.push('Depth images incomplete or missing');
+    const rtReady=rtR.length===0;
+    let rtc;
+    if(s.rtabmap_status==='running'&&!state_job_running(s))rtc=chip('warn','stage says running (stale?)');
+    else if(s.rtabmap_db)rtc=chip(s.rtabmap_status==='done'?'ok':'warn','map.db '+s.rtabmap_db_mb+' MB'+(s.rtabmap_status==='done'?'':' ('+(s.rtabmap_status||'?')+')'));
+    else if(s.rtabmap_status==='failed')rtc=chip('bad','last run failed',s.rtabmap_error||'');
+    else rtc=chip('mute','no map');
+    const rtCell=`<td>${rtc}<div class="row">${btn(s.rtabmap_db?'Rebuild map':'Build map','rtabmap',s.id,{dis:!rtReady,why:rtR.join('\n'),primary:rtReady&&!s.rtabmap_db})}${s.rtabmap_db?btn('Viewer','rtabmap_viewer',s.id)+btn('Open folder','open_rtabmap',s.id):''}</div></td>`;
+
     rows.insertAdjacentHTML('beforeend',`<tr>
       <td><span class="sid">${esc(s.id)}</span><div class="mut small">${esc(s.label)}</div><div class="row">${btn('Open folder','open_folder',s.id)}</div></td>
       <td>${s.frames} frames<div style="margin-top:4px">${gyro}</div></td>
@@ -532,6 +599,7 @@ function render(){
       <td>${cal}<div class="row">${btn('Install calibration','calibration',s.id,{dis:!hasF,why:hasF?'':'no frames'})}</div></td>
       <td>${dep}<div class="row">${btn('Dry run','da3_dry',s.id,{dis:!!dwhy,why:dwhy})}${btn(s.depth_count?'Rerun DA3':'Run DA3','da3',s.id,{dis:!!dwhy,why:dwhy,primary:s.has_manifest&&s.depth_count===0})}${s.depth_count?btn('Open depth','open_depth',s.id):''}</div></td>
       <td>${chip(orbReady?'ok':'bad',orbReady?'ready':'not ready',reasons.join('\n'))}<div class="row">${orb}</div></td>
+      ${rtCell}
       <td>${vlm}<div class="row">${vlmBtn}</div></td></tr>`);}
 }
 function state_job_running(s){return busy&&window._jobSession===s.id;}
@@ -547,6 +615,7 @@ document.addEventListener('click',async e=>{
   if(a==='vlm'&&s){
     const d=state.doctor&&state.doctor.stages&&state.doctor.stages.vlm;
     if(d&&d.ready===false&&!confirm('Doctor says VLM is not ready on this machine:\n'+d.blocked_by.join('\n')+'\n\nRun anyway?'))return;}
+  if(a==='rtabmap'&&s&&s.rtabmap_db&&!confirm('A map already exists and will be overwritten. Continue?'))return;
   const r=await api('/api/run',{action:a,session:sid});
   if(r.error)alert(r.error);else{jobNext=0;$('#log').textContent='';window._jobSession=sid;}
   pollJob();});

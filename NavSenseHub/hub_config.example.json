@@ -44,5 +44,11 @@
     "smoke_command": [],
     "smoke_expect_rc": [0],
     "notes": ""
+  },
+
+  "rtabmap": { 
+    "detection_rate": 2,
+    "extra_args": "",
+    "replay_args": ""
   }
 }
