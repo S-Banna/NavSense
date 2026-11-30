@@ -272,16 +272,26 @@ class Jobs:
         if not (p and p.poll() is None):
             return
         if getattr(self, "stop_cmd", None):
-            self.log("=== cancel: asking the job to stop cleanly (the map is written on shutdown)...")
-            try:
-                subprocess.run(self.stop_cmd, capture_output=True, timeout=20)
-            except Exception as e:  # noqa: BLE001
-                self.log(f"graceful stop failed: {e}")
-            t = threading.Timer(90, self._force_kill, args=(p,))
-            t.daemon = True
-            t.start()
+            self.log("=== cancel: stopping cleanly (RTAB-Map writes the map on shutdown; this can take a minute)...")
+            threading.Thread(target=self._graceful_stop, args=(p,), daemon=True).start()
             return
         self._force_kill(p)
+
+    def _graceful_stop(self, p):
+        try:
+            sp = subprocess.Popen(self.stop_cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                stdin=subprocess.DEVNULL, text=True, encoding="utf-8", errors="replace")
+            for line in sp.stdout:
+                self.log(line.rstrip("\r\n"))
+            sp.wait()
+        except Exception as e:  # noqa: BLE001
+            self.log(f"stop command failed: {e}")
+        deadline = time.time() + 90
+        while p.poll() is None and time.time() < deadline:
+            time.sleep(1)
+        if p.poll() is None:
+            self.log("=== still running: forcing it to stop")
+            self._force_kill(p)
 
     def _force_kill(self, p):
         if p.poll() is None:
@@ -586,8 +596,10 @@ function render(){
     if(s.depth_count<s.frames||s.depth_count===0)rtR.push('Depth images incomplete or missing');
     const rtReady=rtR.length===0;
     let rtc;
+    const cx=s.rtabmap_status==='failed'&&s.rtabmap_error==='cancelled from the hub';
     if(s.rtabmap_status==='running'&&!state_job_running(s))rtc=chip('warn','stage says running (stale?)');
-    else if(s.rtabmap_db)rtc=chip(s.rtabmap_status==='done'?'ok':'warn','map.db '+s.rtabmap_db_mb+' MB'+(s.rtabmap_status==='done'?'':' ('+(s.rtabmap_status||'?')+')'));
+    else if(s.rtabmap_db)rtc=chip(s.rtabmap_status==='done'?'ok':'warn','map.db '+s.rtabmap_db_mb+' MB'+(s.rtabmap_status==='done'?'':(cx?' (partial: cancelled)':' ('+(s.rtabmap_status||'?')+')')));
+    else if(cx)rtc=chip('warn','cancelled');
     else if(s.rtabmap_status==='failed')rtc=chip('bad','last run failed',s.rtabmap_error||'');
     else rtc=chip('mute','no map');
     const rtCell=`<td>${rtc}<div class="row">${btn(s.rtabmap_db?'Rebuild map':'Build map','rtabmap',s.id,{dis:!rtReady,why:rtR.join('\n'),primary:rtReady&&!s.rtabmap_db})}${s.rtabmap_db?btn('Viewer','rtabmap_viewer',s.id)+btn('Open folder','open_rtabmap',s.id):''}</div></td>`;

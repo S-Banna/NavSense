@@ -3,7 +3,7 @@
 Run RTAB-Map offline on one NavSense session: replay RGB + depth into ROS 2 and let RTAB-Map build the map.
 
   py run_rtabmap.py --session <sessions>/20261129_101500 [--config hub_config.json]
-  py run_rtabmap.py --session <s> --stop      # ask a running build to shut down cleanly (writes the db)
+  py run_rtabmap.py --session <s> --stop      # SIGINT the replay + RTAB-Map, wait for the db to be written, kill what is left
   py run_rtabmap.py --session <s> --viewer    # open the finished map in rtabmap-databaseViewer
   py run_rtabmap.py --session <s> --force     # run even if the pre-flight checks fail
 
@@ -28,12 +28,12 @@ HERE = Path(__file__).resolve().parent
 IS_WINDOWS = os.name == "nt"
 IMG_EXTS = {".jpg", ".jpeg", ".png"}
 STAGE = "rtabmap_offline"
-OUT_REL = Path("slam") / "rtabmap"                 # <session>/slam/rtabmap/{map.db, run.pid, rtabmap.log}
+OUT_REL = Path("slam") / "rtabmap"                 # <session>/slam/rtabmap/{map.db, rtabmap.log, stop}
 SHELL_SCRIPT = HERE / "run_rtabmap_offline.sh"
 STRIP_CR = "tr -d '\\r'"                            # makes the .sh immune to CRLF line endings
 ROS_DEFAULTS = {"wsl_distro": "", "setup": "/opt/ros/jazzy/setup.bash",
                 "workspace": "$HOME/navsense_ws", "maps_dir": "$HOME/maps"}
-RT_DEFAULTS = {"detection_rate": 2, "extra_args": "", "replay_args": ""}
+RT_DEFAULTS = {"detection_rate": 2, "extra_args": "", "replay_args": "", "viz": True, "sync_yaml": True}
 
 
 def say(msg):
@@ -81,6 +81,7 @@ def run_inner(ros, rt, session):
     args = ((f"--Rtabmap/DetectionRate {rate} " if rate not in (None, "") else "") + str(rt.get("extra_args") or "")).strip()
     return (f'export NAVSENSE_SETUP={shlex.quote(ros["setup"])} NAVSENSE_WS="{ros["workspace"]}" '
             f'NAVSENSE_MAPS="{ros["maps_dir"]}" RTABMAP_ARGS={shlex.quote(args)} '
+            f'RTABMAP_VIZ={"1" if rt.get("viz") else "0"} '
             f'REPLAY_ARGS={shlex.quote(str(rt.get("replay_args") or ""))}; '
             f'bash <({STRIP_CR} < {shlex.quote(ros_path(SHELL_SCRIPT))}) {shlex.quote(ros_path(session))}')
 
@@ -195,12 +196,74 @@ def set_stage(session: Path, status, **fields):
 
 
 # ---------------------------------------------------------------------------------------------- actions
+# Patterns use the [x] trick so the shell running this script never matches itself.
+STOP_SH = r"""
+OUT=@OUT@
+PAT_LAUNCH='ros2 launch [r]tabmap_launch'
+PAT_NODES='[r]tabmap_slam/rtabmap|[r]tabmap_odom/rgbd_odometry|[r]tabmap_viz/rtabmap_viz'
+PAT_REPLAY='navsense_bridge[ /][r]eplay'
+ALL="$PAT_LAUNCH|$PAT_NODES|$PAT_REPLAY"
+if ! pgrep -f "$ALL" >/dev/null; then echo "[stop] nothing is running"; exit 0; fi
+mkdir -p "$OUT"; touch "$OUT/stop"
+echo "[stop] SIGINT to the replay and RTAB-Map (RTAB-Map writes the map database on shutdown)"
+pkill -INT -f "$PAT_REPLAY"
+pkill -INT -f "$PAT_LAUNCH"
+for _ in $(seq 1 90); do pgrep -f "$PAT_LAUNCH|$PAT_NODES" >/dev/null || break; sleep 1; done
+if pgrep -f "$ALL" >/dev/null; then
+  echo "[stop] still alive after 90 s: killing what is left (the map may be incomplete)"
+  pkill -KILL -f "$ALL"
+fi
+echo "[stop] done"
+"""
+
+
+def stop_inner(session: Path):
+    return STOP_SH.replace("@OUT@", shlex.quote(ros_path(session / OUT_REL)))
+
+
 def do_stop(session: Path, ros):
-    pidfile = shlex.quote(ros_path(session / OUT_REL / "run.pid"))
-    inner = (f'P=$(cat {pidfile} 2>/dev/null); '
-             f'if [ -n "$P" ] && tr "\\0" " " < /proc/$P/cmdline 2>/dev/null | grep -qF {shlex.quote(ros_path(session))}; '
-             f'then kill -INT "$P" && echo "stop signal sent to $P"; else echo "no running build found for this session"; fi')
-    return subprocess.run(ros_cmd(ros, inner)).returncode
+    """Stop every RTAB-Map / replay process (one job at a time, so no per-session matching), then wait."""
+    return subprocess.run(ros_cmd(ros, stop_inner(session)), stdin=subprocess.DEVNULL).returncode
+
+
+def read_calibration(p: Path):
+    t = p.read_text(encoding="utf-8", errors="replace")
+    w, h = re.search(r"image_width:\s*(\d+)", t), re.search(r"image_height:\s*(\d+)", t)
+    k = re.search(r"camera_matrix:.*?data:\s*\[([^\]]+)\]", t, re.S)
+    d = re.search(r"distortion_coefficients:.*?data:\s*\[([^\]]+)\]", t, re.S)
+    if not (w and h and k):
+        return None
+    kv = [float(x) for x in k.group(1).split(",")]
+    dv = [float(x) for x in d.group(1).split(",")] if d else [0.0] * 5
+    return {"Camera.width": int(w.group(1)), "Camera.height": int(h.group(1)),
+            "Camera1.fx": kv[0], "Camera1.fy": kv[4], "Camera1.cx": kv[2], "Camera1.cy": kv[5],
+            "Camera1.k1": dv[0], "Camera1.k2": dv[1], "Camera1.p1": dv[2], "Camera1.p2": dv[3]}
+
+
+def sync_yaml(session: Path):
+    """The receiver writes orbslam3_phone.yaml with PLACEHOLDER intrinsics. Copy the installed calibration's values in
+    (the original is kept once as orbslam3_phone.yaml.bak) so the replay node publishes the same geometry DA3 used."""
+    cal, yml = session / "calibration" / "camera_info.yaml", session / "orbslam3_phone.yaml"
+    if not (cal.is_file() and yml.is_file()):
+        return
+    want = read_calibration(cal)
+    if not want:
+        return
+    txt = new = yml.read_text(encoding="utf-8", errors="replace")
+    changed = []
+    for key, val in want.items():
+        m = re.search(rf"^(\s*{re.escape(key)}\s*:\s*)([-+0-9.eE]+)", new, re.M)
+        if not m or abs(float(m.group(2)) - val) <= 1e-4:
+            continue
+        text = str(int(val)) if key.startswith("Camera.") else f"{val:.9g}"
+        new = new[:m.start(2)] + text + new[m.end(2):]
+        changed.append(key)
+    if changed:
+        bak = yml.with_name(yml.name + ".bak")
+        if not bak.exists():
+            bak.write_text(txt, encoding="utf-8")
+        yml.write_text(new, encoding="utf-8")
+        say(f"[prep] orbslam3_phone.yaml: updated {', '.join(changed)} from calibration/camera_info.yaml (original kept as {bak.name})")
 
 
 def do_viewer(session: Path, ros):
@@ -214,6 +277,11 @@ def do_viewer(session: Path, ros):
 
 
 def do_run(session: Path, ros, rt, force):
+    if rt.get("sync_yaml", True):
+        try:
+            sync_yaml(session)
+        except Exception as e:  # noqa: BLE001
+            say(f"[prep] could not sync orbslam3_phone.yaml: {e}")
     errs, warns = preflight(session)
     for w in warns:
         say(f"[preflight] warning: {w}")
@@ -230,6 +298,8 @@ def do_run(session: Path, ros, rt, force):
     set_stage(session, "running", started_utc=utc_now(), finished_utc=None, error=None)
     say("[rtabmap] launching in " + ("WSL" if IS_WINDOWS else "this Linux environment"))
     rc = subprocess.run(cmd, stdin=subprocess.DEVNULL).returncode
+    # safety net: whatever happened above, leave no ROS processes behind
+    subprocess.run(ros_cmd(ros, stop_inner(session)), stdin=subprocess.DEVNULL)
 
     db = session / OUT_REL / "map.db"
     if rc == 0 and db.is_file():
