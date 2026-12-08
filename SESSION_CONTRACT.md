@@ -10,7 +10,7 @@ If you build or change a stage, this is the only thing you need to satisfy. You 
 else's code.
 
 Companion files: `manifest.schema.json` (formal shape), `manifest.example.json` (filled example),
-`../navsense_hub/doctor.py` (per-machine readiness check), `PROJECT_SUMMARY.md` (how we got here).
+`../NavSenseHub/doctor.py` (per-machine readiness check), `PROJECT_SUMMARY.md` (how we got here).
 
 ---------------------------------------------------------------------------------------------------------------------
 
@@ -54,14 +54,14 @@ Companion files: `manifest.schema.json` (formal shape), `manifest.example.json` 
   orbslam3_phone.yaml              ORB-SLAM3-style settings TEMPLATE (placeholders for calibration)   prepare
   sync_report.txt                  gaps, IMU samples per frame, gyro sanity        prepare
   # ---- calibration (added by calibration tools; may be missing or placeholder) --------------------------
-  calibration/camera_info.yaml     ROS camera_info (ost.yaml) for the saved portrait image size
+  calibration/camera_info.yaml     ROS camera_info (ost.yaml) for the saved landscape image size
   calibration/extrinsics.json      IMU<->camera rotation/translation + time offset
   calibration/wheel.json           encoder scale + track width
   # ---- stage outputs ----------------------------------------------------------------------------------
   depth/<ts_ns>.png                DA3 depth, 16-bit PNG, millimetres, 0 = invalid  depth_da3
   depth/depth_meta.json            model, scale, focal used, runtime               depth_da3
   slam/rtabmap/...                 map.db, trajectory_tum.txt, trajectory_meta.json, grid.pgm/.yaml   rtabmap_offline / rtabmap_live
-  slam/orbslam3/...                PLACEHOLDER (teammate decides; must include trajectory_tum.txt + trajectory_meta.json)
+  slam/orbslam3/...                atlas.osa, trajectory_tum.txt, keyframe_trajectory_tum.txt, trajectory_meta.json, orbslam3_run.yaml   orbslam3
   semantic/...                     PLACEHOLDER (VLM)
   eval/...                         FUTURE: metrics.json, plots
   logs/<stage>.log                 one log per stage run
@@ -91,7 +91,7 @@ transfer. The manifest's `streams.*.present` flags say what is really there.
   must still use BigInt if a phone has been up for >100 days.
 
 ### 3.2 Coordinate frames
-- **Image / camera frame(()) (OpenCV optical): x right, y down, z forward. Images are saved **upright landscape**
+- **Image / camera frame** (OpenCV optical): x right, y down, z forward. Images are saved **upright landscape**
   1280×720 (back camera, phone landscape, top of phone to the robot's left, rotation_cw_deg = 0). All
   intrinsics refer to this saved landscape image.
 - **IMU / body frame** (Android device frame, phone held landscape): x right, y up, z out of the screen.
@@ -176,7 +176,7 @@ Optional: `machine{hostname,os}`, `started_utc`, `finished_utc`, `tool{name,vers
 | `prepare` | raw files (and frames, or `video.h264`+`video.jsonl` to re-extract them) | EuRoC-style files, `sync_report.txt`, manifest `streams` | any Python machine |
 | `depth_da3` | RGB frames, intrinsics | `depth/`, `depth_meta.json` | the DA3 machine (CUDA GPU) |
 | `rtabmap_offline` | RGB frames + `depth/` (+ encoder/IMU later) | `slam/rtabmap/*` | ROS 2 + RTAB-Map machine (WSL2) |
-| `orbslam3` | `mav0/`, `timestamps.txt`, settings yaml | `slam/orbslam3/*` | **PLACEHOLDER** (teammate's machine) |
+| `orbslam3` | `mav0/cam0/data`, `timestamps.txt`, settings yaml, `manifest.json` | slam/orbslam3/* (RGB-D mapping only) | Linux machine with ORB-SLAM3 built |
 | `eval` | trajectories from 2+ methods | `eval/*` | future, any Python machine |
 | `live_ingest` | phone streaming to the receiver | ROS topics (below) + optional recording | ROS 2 machine |
 | `rtabmap_live` | live topics (+ depth later) | live map, saved `map.db` | ROS 2 machine, later |
@@ -187,7 +187,7 @@ Optional: `machine{hostname,os}`, `started_utc`, `finished_utc`, `tool{name,vers
 
 | topic | type | content |
 |---|---|---|
-| `/camera/image_raw` | `sensor_msgs/Image` | portrait, `bgr8` or `mono8`, stamped with capture time |
+| `/camera/image_raw` | `sensor_msgs/Image` | portrait /camera/image_raw, `bgr8` or `mono8`, stamped with capture time |
 | `/camera/camera_info` | `sensor_msgs/CameraInfo` | only when a real calibration file is supplied (never invented) |
 | `/camera/depth/image_raw` | `sensor_msgs/Image` | `32FC1` metres, replay only (live depth later) |
 | `/imu/data_raw` | `sensor_msgs/Imu` | merged gyro+accel, frame `imu`, no orientation |
@@ -211,7 +211,7 @@ Every stage is runnable as a command with this shape (names are a proposal; the 
 
 - Default: copy/zip the whole folder (shared drive, USB, scp). Check integrity with a `SHA256SUMS` file if the
   transfer is unreliable.
-- **`slam_bundle`** (minimum for a machine that only runs ORB-SLAM3): `manifest.json`, `mav0/`, `timestamps.txt`,
+- **`slam_bundle`** (minimum for a machine that only runs ORB-SLAM3): `manifest.json`, `mav0/`, `timestamps.txt`, `depth/`,
   `orbslam3_phone.yaml`, `calibration/`, `sync_report.txt`. Results come back as `slam/orbslam3/` (+ manifest entry).
 - The DA3 machine needs `mav0/cam0/data/` and `calibration/` and returns `depth/` + `depth_meta.json`.
 - Large raw files (`video.h264`) are optional in transfers: frames can always be regenerated with
@@ -308,7 +308,7 @@ The metadata specifies:
 - `frame`: `camera`
 - `method`: `ORB-SLAM3 RGB-D`
 - `mode`: `mapping`
-- `scale`: `metric`
+- `scale`: `metric` is nominal: depth comes from a monocular network, and scale consistency has not been evaluated.
 - Processed frames and tracking statistics
 
 Execution logs are stored in `<session>/logs/orbslam3.log`.
@@ -353,7 +353,7 @@ ORB-SLAM3 uses the Pangolin viewer during execution to visualize the camera traj
 **Stage inputs:** `streams.rgb.present = true`, `semantic/frame_embeddings.npz`  
 **Stage outputs:** updates `semantic/landmarks.json`, `semantic/query_result.json`
 
-**Interface contract:** the stage accepts `--session <folder> --query "text"` and exits 0 with
+**Interface contract:** the stage accepts `--session <folder>` and exits 0 with
 `query_result.json` written, or non-zero on failure. Pose format: same as trajectory entries
 (`tx ty tz qx qy qz qw` in the map frame). Confidence is a float in [0, 1].
 

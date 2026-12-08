@@ -13,13 +13,13 @@ Depth comes from a monocular depth network (**Depth Anything 3, DA3**) run offli
 live loop (~5 FPS).
 
 Two SLAM tracks are compared: **RTAB-Map** (ROS 2, on one Windows laptop under WSL2) and **ORB-SLAM3**
-(a separate Linux machine; see section 10). NavSenseHub will be a single, demo-able "hub" app that ties everything
+(a separate Linux machine; see section 10). NavSenseHub is a single, demo-able "hub" app that ties everything
 together (section 14).
 
 ```
  phone (Android app) -- Wi-Fi/TCP --> laptop receiver --> session folder         --> DA3 (offline depth)
    ^ camera, IMU                       (Windows script   (see SESSION_CONTRACT)  --> RTAB-Map (ROS 2, WSL2)
-   | USB-OTG                           or ROS 2 bridge)                          --> ORB-SLAM3 (PLACEHOLDER)
+   | USB-OTG                           or ROS 2 bridge)                          --> ORB-SLAM3
    |                                          |
  Arduino + L298N + 2 encoders  <---- car commands (w/a/d/stop) via the phone
 ```
@@ -95,7 +95,7 @@ Current design:
 
 ## 5. Windows receiver (recording) - `navsense_receiver.py` v0.4
 
-Runs on the lead's Windows laptop. `python navsense_receiver.py --no-display` listens on port 8765.
+Runs on a Windows laptop. `python navsense_receiver.py --no-display` listens on port 8765.
 - Decodes H.264 (PyAV) and writes them
   on background threads as `mav0/cam0/data/<capture_ns>.jpg` (PNG optional). Frame names carry the capture time.
 - Saves everything in the layout of `SESSION_CONTRACT.md` (raw video + per-packet index, `imu.jsonl`,
@@ -134,9 +134,6 @@ inbound rules for TCP 8765 in Windows Firewall and in the Hyper-V firewall (disp
   **Planned**: extend it to also replay IMU and encoder data from a recorded session.
 - Manual driving: `ros2 run teleop_twist_keyboard teleop_twist_keyboard --ros-args -p key_timeout:=0.6` (hold a key;
   ~0.5 s stop latency by design; a sticky-key driver is a possible improvement).
-- Camera calibration (not yet done): `ros2 run camera_calibration cameracalibrator --size 8x6 --square 0.025
-  --no-service-check --ros-args -r image:=/camera/image_raw` (the flag is needed because the bridge has no
-  `set_camera_info` service; use *Save*, not *Commit*).
 
 Gotchas: **if `ros2 topic list` hangs or nodes can't see each other, run `ros2 daemon stop; ros2 daemon start`**
 (this cost hours once; RTAB-Map's "did not receive data" warnings were also just this). RTAB-Map's `rtabmap_viz`
@@ -148,8 +145,7 @@ prints a harmless Qt "wrong permissions on runtime directory" warning under WSLg
 
 - Input: two recordings as folders `rgb/` (jpg) and `depth/` (16-bit PNG, millimetres) named `*_frame_NNNN`:
   `output_orbslam_metric3` (corridor + room, 1035 frames) and `output_orbslam_metric4` (second pass, ~1028 frames).
-  DEPRECATED: Images are 720x1280 portrait; intrinsics from the ORB-SLAM3 settings `camera.yaml` (fx 1042.0, fy 1040.3,
-  cx 358.9, cy 646.4, 30 fps); typical depth ~5.7 m (plausible indoors).
+  DEPRECATED: Images are 1280x720 landscape; intrinsics from the ORB-SLAM3 settings `camera.yaml`; typical depth ~5.7 m (plausible indoors).
 - Mapping: `ros2 launch rtabmap_launch rtabmap.launch.py rtabmap_args:="--delete_db_on_start" rgb_topic:=...
   depth_topic:=... camera_info_topic:=... frame_id:=base_link approx_sync:=false qos:=1 database_path:=~/maps/<name>.db
   rtabmap_viz:=true`. Localisation: same without `--delete_db_on_start`, plus `localization:=true`.
@@ -171,12 +167,12 @@ prints a harmless Qt "wrong permissions on runtime directory" warning under WSLg
 
 ---------------------------------------------------------------------------------------------------------------------
 
-## 9. Calibration status (nothing is calibrated yet)
+## 9. Calibration status
 
 | item | state | plan |
 |---|---|---|
 | Camera intrinsics (1280x720) | calibrated against two phones | checkerboard with `camera_calibration`, focus locked |
-| Camera-IMU rotation | landscape matrices (see table 2.2 in session contract), status still derived, untested | verify |
+| Camera-IMU rotation | landscape matrices (see table 3.2 in session contract), status still derived, untested | verify |
 | Camera-IMU translation + time offset | unknown (zeros) | Kalibr, or online estimation inside the VIO |
 | Wheel | calibrated by arithmetic, still needs the 2 m taped test | m_per_pulse = 0.0102102, pulses_per_m = 97.94, track_width_m = 0.135; track width 135 mm is geometric; effective width during pivot is larger (wheel scrub), should measure before trusting it for turns |
 | IMU noise | EuRoC defaults x5 | Allan variance, or static recording (`--static-seconds`) |
@@ -304,19 +300,13 @@ and deciding whether embeddings are pre-computed offline or on-demand.
 1. Calibration: camera intrinsics, wheel parameters, camera-IMU (section 9).
 2. Run DA3 on the new good recording; map it with RTAB-Map; compare with ORB-SLAM3 on the same session.
 3. Extend `replay` to publish IMU + encoders from a session; add wheel odometry (`/odom`) and `robot_localization`.
-4. Fill the placeholders (ORB-SLAM3, VLM) and the DA3 environment notes.
-5. Hub: manifest generator, stage runners, live ingest -> RTAB-Map, dashboards (PlotJuggler/Foxglove/rqt).
-6. Live RTAB-Map + Nav2 (stretch: the car is forward-only and bang-bang, which Nav2 does not expect).
+4. Hub: manifest generator, stage runners, live ingest -> RTAB-Map, dashboards (PlotJuggler/Foxglove/rqt).
+5. Live RTAB-Map + Nav2 (stretch: the car is forward-only and bang-bang, which Nav2 does not expect).
 
-## 14. Planned hub and decisions so far
+## 14. Decisions so far
 
-Requested: one app/hub that (1) loads and prepares offline data, (2) runs DA3, (3) routes to ORB-SLAM3 or RTAB-Map,
-(4) wraps their offline visualisers with start/save/stop, (5) ingests the robot's live stream for ROS 2,
-(6) feeds live RTAB-Map + Nav2, (7) shows streams/graphs/replay, (8) localises in real time, (9) simulates "live"
-from a recording.
-
-Decisions: files + `manifest.json` are the interface between sub-apps (`SESSION_CONTRACT.md`); each machine runs
-`doctor.py` so unavailable stages are greyed out and cached results are used; "simulated live" (9) is the default
+Files + `manifest.json` are the interface between sub-apps (`SESSION_CONTRACT.md`); each machine runs
+`doctor.py` so unavailable stages are greyed out and cached results are used; "simulated live" is the default
 demo path because live demos fail (Wi-Fi, USB, throttling); live ORB-SLAM3 is skipped (offline benchmark only);
 existing tools are wrapped, not rebuilt; a calibration stage and an evaluation stage (trajectory comparison with
 `evo`) are added to the plan.
@@ -327,15 +317,15 @@ RTAB-Map -> localise), (3) CLI hub, then a simple web UI, (4) simulated-live + d
 
 ## 15. File index (what exists and where)
 
-| file | what | owner |
-|---|---|---|
-| `MainActivity.kt`, `CarLink.kt` | Android app | lead |
-| `car_encoder.ino` | Arduino sketch (motors + 2 encoders) | lead |
-| `navsense_receiver.py`, `extract_frames.py` | Windows recorder, export, frame re-extraction | lead |
-| `navsense_bridge.tar.gz` | ROS 2 package (`bridge`, `replay`) | lead |
-| `APP_PATCH.md` | app patch notes (encoder wiring, imu/camera info, focus lock) | lead |
-| `SESSION_CONTRACT.md`, `manifest.*` | the contract | all |
-| `doctor.py`, `hub_config.example.json` | per-machine readiness check | all (ORB-SLAM3 + VLM blocks) |
+| file | what |
+|---|---|
+| `MainActivity.kt`, `CarLink.kt` | Android app |
+| `car_encoder.ino` | Arduino sketch (motors + 2 encoders) |
+| `navsense_receiver.py`, `extract_frames.py` | Windows recorder, export, frame re-extraction |
+| `navsense_bridge.tar.gz` | ROS 2 package (`bridge`, `replay`) |
+| `APP_PATCH.md` | app patch notes (encoder wiring, imu/camera info, focus lock) |
+| `SESSION_CONTRACT.md`, `manifest.*` | the contract |
+| `doctor.py`, `hub_config.example.json` | per-machine readiness check |
 
 ## 16. Glossary
 
