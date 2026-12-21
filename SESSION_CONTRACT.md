@@ -175,7 +175,7 @@ Optional: `machine{hostname,os}`, `started_utc`, `finished_utc`, `tool{name,vers
 |---|---|---|---|
 | `prepare` | raw files (and frames, or `video.h264`+`video.jsonl` to re-extract them) | EuRoC-style files, `sync_report.txt`, manifest `streams` | any Python machine |
 | `depth_da3` | RGB frames, intrinsics | `depth/`, `depth_meta.json` | the DA3 machine (CUDA GPU) |
-| `rtabmap_offline` | RGB frames + `depth/` (+ encoder/IMU later) | `slam/rtabmap/*` | ROS 2 + RTAB-Map machine (WSL2) |
+| `rtabmap_offline` | RGB frames + `depth/`, `mav0/imu0/data.csv`, `encoder.csv`, camera and wheel calibration | `slam/rtabmap/*` | ROS 2 + RTAB-Map + `robot_localization` machine (WSL2) |
 | `orbslam3` | `mav0/cam0/data`, `timestamps.txt`, settings yaml, `manifest.json` | slam/orbslam3/* (RGB-D mapping only) | Linux machine with ORB-SLAM3 built |
 | `eval` | trajectories from 2+ methods | `eval/*` | future, any Python machine |
 | `live_ingest` | phone streaming to the receiver | ROS topics (below) + optional recording | ROS 2 machine |
@@ -183,16 +183,24 @@ Optional: `machine{hostname,os}`, `started_utc`, `finished_utc`, `tool{name,vers
 | `nav2` | `map.db`/`grid`, odometry, localisation | navigation | ROS 2 machine, stretch goal |
 | `vlm` | map/images + text query | goal pose | **PLACEHOLDER** |
 
-**Live ROS 2 topics** (published by `navsense_bridge`; the replay node publishes the same names):
+**ROS 2 topics** (`navsense_bridge` publishes live inputs; `navsense_fusion` publishes recorded-session inputs):
 
 | topic | type | content |
 |---|---|---|
-| `/camera/image_raw` | `sensor_msgs/Image` | portrait /camera/image_raw, `bgr8` or `mono8`, stamped with capture time |
+| `/clock` | `rosgraph_msgs/Clock` | offline replay advances simulated ROS time from the recorded session timestamps |
+| `/camera/image_raw` | `sensor_msgs/Image` | live bridge may publish portrait; offline replay publishes saved landscape, `bgr8`, stamped in the shared ROS replay clock |
 | `/camera/camera_info` | `sensor_msgs/CameraInfo` | only when a real calibration file is supplied (never invented) |
 | `/camera/depth/image_raw` | `sensor_msgs/Image` | `32FC1` metres, replay only (live depth later) |
 | `/imu/data_raw` | `sensor_msgs/Imu` | merged gyro+accel, frame `imu`, no orientation |
 | `/wheel_ticks` | `sensor_msgs/JointState` | `position = [left, right]` cumulative pulses |
+| `/wheel/odometry` | `nav_msgs/Odometry` | differential-drive odometry derived from cumulative ticks |
+| `/odometry/filtered` | `nav_msgs/Odometry` | `robot_localization` EKF output; the offline RTAB-Map runner uses this as external odometry |
 | `/cmd_vel` | `geometry_msgs/Twist` | in. Mapped to the car's `w`/`a`/`d`/stop (bang-bang, forward only) |
+
+The offline replay publishes `/clock`; the EKF and RTAB-Map use that simulated clock so file-loading delays do not
+desynchronize sensor timestamps. The EKF fuses wheel forward velocity and IMU angular velocity about robot z only.
+The IMU frame is transformed so positive Android-frame x gyro maps to positive robot yaw (left turn); accelerometer
+data is published but not fused.
 
 ### Stage runner interface (the part a hub can rely on)
 Every stage is runnable as a command with this shape (names are a proposal; the semantics are the contract):

@@ -49,6 +49,7 @@
   "rtabmap": { 
     "detection_rate": 2,
     "extra_args": "",
-    "replay_args": ""
+    "replay_args": "",
+    "wheel_calibration": "../NavSenseLogger/calibration/wheel.json"
   }
 }

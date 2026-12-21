@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """
-Run RTAB-Map offline on one NavSense session: replay RGB + depth into ROS 2 and let RTAB-Map build the map.
+Run RTAB-Map offline on one NavSense session: replay RGB-D, wheel ticks, and IMU into ROS 2,
+fuse wheel/gyro odometry, and let RTAB-Map build the map.
 
   py run_rtabmap.py --session <sessions>/20261129_101500 [--config hub_config.json]
   py run_rtabmap.py --session <s> --stop      # SIGINT the replay + RTAB-Map, wait for the db to be written, kill what is left
@@ -33,7 +34,14 @@ SHELL_SCRIPT = HERE / "run_rtabmap_offline.sh"
 STRIP_CR = "tr -d '\\r'"                            # makes the .sh immune to CRLF line endings
 ROS_DEFAULTS = {"wsl_distro": "", "setup": "/opt/ros/jazzy/setup.bash",
                 "workspace": "$HOME/navsense_ws", "maps_dir": "$HOME/maps"}
-RT_DEFAULTS = {"detection_rate": 2, "extra_args": "", "replay_args": "", "viz": True, "sync_yaml": True}
+RT_DEFAULTS = {
+    "detection_rate": 2,
+    "extra_args": "",
+    "replay_args": "",
+    "viz": True,
+    "sync_yaml": True,
+    "wheel_calibration": "",
+}
 
 
 def say(msg):
@@ -56,6 +64,14 @@ def load_cfg(path):
     raw = raw if isinstance(raw, dict) else {}
     ros = {**ROS_DEFAULTS, **{k: v for k, v in (raw.get("ros2") or {}).items() if v not in (None, "") or k == "wsl_distro"}}
     rt = {**RT_DEFAULTS, **(raw.get("rtabmap") or {})}
+    wheel_cal = rt.get("wheel_calibration") or str(
+        HERE.parent / "NavSenseLogger" / "calibration" / "wheel.json"
+    )
+    wheel_path = Path(wheel_cal).expanduser()
+    if not wheel_path.is_absolute():
+        base = Path(path).resolve().parent if path else HERE
+        wheel_path = base / wheel_path
+    rt["wheel_calibration"] = str(wheel_path.resolve())
     return ros, rt
 
 
@@ -81,6 +97,7 @@ def run_inner(ros, rt, session):
     args = ((f"--Rtabmap/DetectionRate {rate} " if rate not in (None, "") else "") + str(rt.get("extra_args") or "")).strip()
     return (f'export NAVSENSE_SETUP={shlex.quote(ros["setup"])} NAVSENSE_WS="{ros["workspace"]}" '
             f'NAVSENSE_MAPS="{ros["maps_dir"]}" RTABMAP_ARGS={shlex.quote(args)} '
+            f'NAVSENSE_WHEEL_CAL={shlex.quote(ros_path(Path(rt["wheel_calibration"])))} '
             f'RTABMAP_VIZ={"1" if rt.get("viz") else "0"} '
             f'REPLAY_ARGS={shlex.quote(str(rt.get("replay_args") or ""))}; '
             f'bash <({STRIP_CR} < {shlex.quote(ros_path(SHELL_SCRIPT))}) {shlex.quote(ros_path(session))}')
@@ -128,7 +145,7 @@ def yaml_num(txt, key):
     return float(m.group(1)) if m else None
 
 
-def preflight(s: Path):
+def preflight(s: Path, configured_wheel_calibration: Path):
     """Return (errors, warnings). Guards against the mistakes that silently ruin a map."""
     errs, warns = [], []
     if not isinstance(read_json(s / "manifest.json"), dict):
@@ -139,6 +156,10 @@ def preflight(s: Path):
         errs.append("no RGB frames in mav0/cam0/data")
     if nd < nf:
         errs.append(f"depth incomplete ({nd}/{nf}): run DA3 first")
+    if not (s / "encoder.csv").is_file():
+        errs.append("missing encoder.csv: wheel/IMU fusion requires recorded wheel counts")
+    if not (s / "mav0" / "imu0" / "data.csv").is_file():
+        errs.append("missing mav0/imu0/data.csv: run Prepare/export first")
 
     ypath = s / "orbslam3_phone.yaml"
     if not ypath.is_file():
@@ -171,12 +192,35 @@ def preflight(s: Path):
                 errs.append(f"yaml focal {focal:.1f} px differs from the installed calibration {cfocal:.1f} px "
                             f"(RTAB-Map would use the wrong geometry)")
     else:
-        warns.append("no calibration/camera_info.yaml installed: cannot cross-check the focal length")
+        errs.append("missing calibration/camera_info.yaml: calibrated intrinsics are required for session replay")
 
     meta = read_json(s / "depth" / "depth_meta.json") or {}
     df = meta.get("focal_px_used")
     if isinstance(df, (int, float)) and abs(df - focal) / focal > 0.02:
         errs.append(f"depth was made with focal {df:.1f} px but the yaml says {focal:.1f} px: rerun DA3 or fix the yaml")
+
+    wheel_file = s / "calibration" / "wheel.json"
+    if not wheel_file.is_file():
+        wheel_file = configured_wheel_calibration
+        warns.append(f"using configured wheel calibration outside this session: {wheel_file}")
+        manifest = read_json(s / "manifest.json") or {}
+        wheel_status = ((manifest.get("calibration") or {}).get("wheel") or {}).get("status")
+        if wheel_status != "calibrated":
+            warns.append(
+                "wheel calibration is not marked calibrated in this session; "
+                "the encoder scale and track width need a taped-distance/turn test"
+            )
+    if not wheel_file.is_file():
+        errs.append(f"wheel calibration JSON not found: {wheel_file}")
+    else:
+        wheel = read_json(wheel_file)
+        if not isinstance(wheel, dict):
+            errs.append(f"wheel calibration is not valid JSON: {wheel_file}")
+        else:
+            for key in ("m_per_pulse", "track_width_m"):
+                value = wheel.get(key)
+                if not isinstance(value, (int, float)) or value <= 0:
+                    errs.append(f"wheel calibration {wheel_file} needs a positive {key}")
     return errs, warns
 
 
@@ -200,15 +244,17 @@ def set_stage(session: Path, status, **fields):
 STOP_SH = r"""
 OUT=@OUT@
 PAT_LAUNCH='ros2 launch [r]tabmap_launch'
-PAT_NODES='[r]tabmap_slam/rtabmap|[r]tabmap_odom/rgbd_odometry|[r]tabmap_viz/rtabmap_viz'
-PAT_REPLAY='navsense_bridge[ /][r]eplay'
-ALL="$PAT_LAUNCH|$PAT_NODES|$PAT_REPLAY"
+PAT_NODES='[r]tabmap_slam/rtabmap|[r]tabmap_odom/rgbd_odometry|[r]tabmap_viz/rtabmap_viz|[r]obot_localization/ekf_node'
+PAT_REPLAY='navsense_fusion[ /]session_replay'
+PAT_FUSION='navsense_fusion[ /]offline_localization'
+ALL="$PAT_LAUNCH|$PAT_NODES|$PAT_REPLAY|$PAT_FUSION"
 if ! pgrep -f "$ALL" >/dev/null; then echo "[stop] nothing is running"; exit 0; fi
 mkdir -p "$OUT"; touch "$OUT/stop"
-echo "[stop] SIGINT to the replay and RTAB-Map (RTAB-Map writes the map database on shutdown)"
+echo "[stop] SIGINT to replay, localization, and RTAB-Map (RTAB-Map writes the map database on shutdown)"
 pkill -INT -f "$PAT_REPLAY"
+pkill -INT -f "$PAT_FUSION"
 pkill -INT -f "$PAT_LAUNCH"
-for _ in $(seq 1 90); do pgrep -f "$PAT_LAUNCH|$PAT_NODES" >/dev/null || break; sleep 1; done
+for _ in $(seq 1 90); do pgrep -f "$ALL" >/dev/null || break; sleep 1; done
 if pgrep -f "$ALL" >/dev/null; then
   echo "[stop] still alive after 90 s: killing what is left (the map may be incomplete)"
   pkill -KILL -f "$ALL"
@@ -282,7 +328,10 @@ def do_run(session: Path, ros, rt, force):
             sync_yaml(session)
         except Exception as e:  # noqa: BLE001
             say(f"[prep] could not sync orbslam3_phone.yaml: {e}")
-    errs, warns = preflight(session)
+    wheel_calibration = session / "calibration" / "wheel.json"
+    if not wheel_calibration.is_file():
+        wheel_calibration = Path(rt["wheel_calibration"])
+    errs, warns = preflight(session, wheel_calibration)
     for w in warns:
         say(f"[preflight] warning: {w}")
     for e in errs:
@@ -294,8 +343,19 @@ def do_run(session: Path, ros, rt, force):
         say(f"missing {SHELL_SCRIPT}")
         return 2
 
+    rt["wheel_calibration"] = str(wheel_calibration.resolve())
     cmd = ros_cmd(ros, run_inner(ros, rt, session))
-    set_stage(session, "running", started_utc=utc_now(), finished_utc=None, error=None)
+    set_stage(
+        session,
+        "running",
+        started_utc=utc_now(),
+        finished_utc=None,
+        error=None,
+        params={
+            "odometry": "robot_localization EKF (wheel velocity + IMU yaw rate)",
+            "wheel_calibration": str(wheel_calibration),
+        },
+    )
     say("[rtabmap] launching in " + ("WSL" if IS_WINDOWS else "this Linux environment"))
     rc = subprocess.run(cmd, stdin=subprocess.DEVNULL).returncode
     # safety net: whatever happened above, leave no ROS processes behind
@@ -304,7 +364,11 @@ def do_run(session: Path, ros, rt, force):
     db = session / OUT_REL / "map.db"
     if rc == 0 and db.is_file():
         set_stage(session, "done", finished_utc=utc_now(), error=None,
-                  outputs={"db": "slam/rtabmap/map.db"}, db_bytes=db.stat().st_size)
+                  outputs={"db": "slam/rtabmap/map.db"}, db_bytes=db.stat().st_size,
+                  params={
+                      "odometry": "robot_localization EKF (wheel velocity + IMU yaw rate)",
+                      "wheel_calibration": str(wheel_calibration),
+                  })
     elif rc == 130:
         set_stage(session, "failed", finished_utc=utc_now(), error="cancelled from the hub",
                   outputs={"db": "slam/rtabmap/map.db"} if db.is_file() else {})

@@ -131,13 +131,14 @@ inbound rules for TCP 8765 in Windows Firewall and in the Hyper-V firewall (disp
   `/camera/image_raw`, `/camera/depth/image_raw` (32FC1 metres), `/camera/camera_info`, plus the static transform
   `base_link -> camera`. Intrinsics come from an ORB-SLAM3 settings yaml or parameters (never invented);
   `inspect_only:=true` reports depth encoding/plausibility; `stride`, `scale`, `speed`, `fps` control load.
-  **Planned**: extend it to also replay IMU and encoder data from a recorded session.
+  The separate `navsense_fusion` package publishes a session-driven `/clock`, replays all session streams against it,
+  converts wheel ticks to odometry, and fuses wheel forward velocity with IMU yaw rate through `robot_localization`.
 - Manual driving: `ros2 run teleop_twist_keyboard teleop_twist_keyboard --ros-args -p key_timeout:=0.6` (hold a key;
   ~0.5 s stop latency by design; a sticky-key driver is a possible improvement).
 
-Gotchas: **if `ros2 topic list` hangs or nodes can't see each other, run `ros2 daemon stop; ros2 daemon start`**
-(this cost hours once; RTAB-Map's "did not receive data" warnings were also just this). RTAB-Map's `rtabmap_viz`
-prints a harmless Qt "wrong permissions on runtime directory" warning under WSLg.
+Build `NavSenseHub/navsense_fusion` once in `~/navsense_ws` (see `README.md`). Before starting a Hub mapping job,
+manually run `ros2 daemon start` in WSL if ROS graph calls are hanging. RTAB-Map's `rtabmap_viz` may print a
+harmless Qt "wrong permissions on runtime directory" warning under WSLg.
 
 ---------------------------------------------------------------------------------------------------------------------
 
@@ -146,9 +147,8 @@ prints a harmless Qt "wrong permissions on runtime directory" warning under WSLg
 - Input: two recordings as folders `rgb/` (jpg) and `depth/` (16-bit PNG, millimetres) named `*_frame_NNNN`:
   `output_orbslam_metric3` (corridor + room, 1035 frames) and `output_orbslam_metric4` (second pass, ~1028 frames).
   DEPRECATED: Images are 1280x720 landscape; intrinsics from the ORB-SLAM3 settings `camera.yaml`; typical depth ~5.7 m (plausible indoors).
-- Mapping: `ros2 launch rtabmap_launch rtabmap.launch.py rtabmap_args:="--delete_db_on_start" rgb_topic:=...
-  depth_topic:=... camera_info_topic:=... frame_id:=base_link approx_sync:=false qos:=1 database_path:=~/maps/<name>.db
-  rtabmap_viz:=true`. Localisation: same without `--delete_db_on_start`, plus `localization:=true`.
+- The Hub runner now replays RGB, depth, camera info, merged IMU, and encoder counts together; it feeds filtered
+  wheel/gyro odometry to RTAB-Map while RTAB-Map uses RGB-D for visual mapping and loop closures.
 - Result: the pipeline ran, localisation mode found loop closures and loaded the old map, but the map looked
   odd. No conclusion yet: those recordings have no wheel/IMU data (RTAB-Map used its own RGB-D visual odometry)
   and the monocular depth scale may drift between frames. A fair comparison needs new recordings with IMU +
@@ -174,7 +174,7 @@ prints a harmless Qt "wrong permissions on runtime directory" warning under WSLg
 | Camera intrinsics (1280x720) | calibrated against two phones | checkerboard with `camera_calibration`, focus locked |
 | Camera-IMU rotation | landscape matrices (see table 3.2 in session contract), status still derived, untested | verify |
 | Camera-IMU translation + time offset | unknown (zeros) | Kalibr, or online estimation inside the VIO |
-| Wheel | calibrated by arithmetic, still needs the 2 m taped test | m_per_pulse = 0.0102102, pulses_per_m = 97.94, track_width_m = 0.135; track width 135 mm is geometric; effective width during pivot is larger (wheel scrub), should measure before trusting it for turns |
+| Wheel | provisional arithmetic, still needs the 2 m taped test | m_per_pulse = 0.0102102, pulses_per_m = 97.94, track_width_m = 0.135; track width 135 mm is geometric; effective width during pivot is larger (wheel scrub), should measure before trusting it for turns |
 | IMU noise | EuRoC defaults x5 | Allan variance, or static recording (`--static-seconds`) |
 
 ---------------------------------------------------------------------------------------------------------------------
@@ -322,7 +322,8 @@ RTAB-Map -> localise), (3) CLI hub, then a simple web UI, (4) simulated-live + d
 | `MainActivity.kt`, `CarLink.kt` | Android app |
 | `car_encoder.ino` | Arduino sketch (motors + 2 encoders) |
 | `navsense_receiver.py`, `extract_frames.py` | Windows recorder, export, frame re-extraction |
-| `navsense_bridge.tar.gz` | ROS 2 package (`bridge`, `replay`) |
+| `navsense_bridge.tar.gz` | ROS 2 phone bridge package (`bridge`, `replay`) |
+| `NavSenseHub/navsense_fusion/` | ROS 2 recorded-session replay, wheel odometry, and EKF package |
 | `APP_PATCH.md` | app patch notes (encoder wiring, imu/camera info, focus lock) |
 | `SESSION_CONTRACT.md`, `manifest.*` | the contract |
 | `doctor.py`, `hub_config.example.json` | per-machine readiness check |

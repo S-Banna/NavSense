@@ -362,8 +362,20 @@ def evaluate_da3_probe(i, c, rep, G, gate, secs):
 
 
 # ----------------------------------------------------------------------------------------------- ROS 2
-ROS_PKGS_REQUIRED = ["rtabmap_launch", "rtabmap_slam", "rtabmap_odom", "navsense_bridge"]
-ROS_PKGS_OPTIONAL = ["teleop_twist_keyboard", "camera_calibration", "rqt_image_view", "robot_localization", "rtabmap_viz"]
+ROS_PKGS_REQUIRED = [
+    "rtabmap_launch",
+    "rtabmap_slam",
+    "rtabmap_odom",
+    "robot_localization",
+    "navsense_fusion",
+]
+ROS_PKGS_OPTIONAL = [
+    "navsense_bridge",
+    "teleop_twist_keyboard",
+    "camera_calibration",
+    "rqt_image_view",
+    "rtabmap_viz",
+]
 ROS_PKGS_NAV2 = ["nav2_bringup", "nav2_map_server"]
 
 ROS_SCRIPT = r'''
@@ -374,7 +386,8 @@ echo "@@ros_distro=${ROS_DISTRO:-}"
 echo "@@ros2=$(command -v ros2)"
 if [ -f @WS@/install/setup.bash ]; then echo "@@ws=1"; source @WS@/install/setup.bash >/dev/null 2>&1; else echo "@@ws=0"; fi
 for p in @PKGS@; do echo "@@pkg:$p=$(ros2 pkg prefix $p 2>/dev/null | head -1)"; done
-echo "@@exe=$(ros2 pkg executables navsense_bridge 2>/dev/null | tr '\n' ',')"
+echo "@@bridge_exe=$(ros2 pkg executables navsense_bridge 2>/dev/null | tr '\n' ',')"
+echo "@@fusion_exe=$(ros2 pkg executables navsense_fusion 2>/dev/null | tr '\n' ',')"
 echo "@@viewer=$(command -v rtabmap-databaseViewer)"
 echo "@@pydeps=$(python3 - <<'PY'
 import importlib
@@ -388,13 +401,6 @@ for m in ("av", "cv2", "numpy", "yaml"):
 print(";".join(out))
 PY
 )"
-timeout 30 ros2 daemon start >/dev/null 2>&1
-echo "@@daemon_start_rc=$?"
-
-echo "@@daemon=$(timeout 10 ros2 daemon status 2>&1 | head -1)"
-
-timeout 20 ros2 topic list >/dev/null 2>&1
-echo "@@topic_rc=$?"
 echo "@@port=$(python3 -c "import socket;s=socket.socket();s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1);s.bind(('0.0.0.0',@PORT@));print('free')" 2>&1 | tail -1)"
 [ -d @MAPS@ ] && echo "@@maps=1" || echo "@@maps=0"
 '''
@@ -446,15 +452,66 @@ def check_ros2(cfg, rep):
     miss = [p for p in rtab if not f.get(f"pkg:{p}")]
     rep.add(G, "RTAB-Map packages", FAIL if miss else OK, ("missing: " + ", ".join(miss)) if miss else "rtabmap_ros present",
             fix="sudo apt install ros-jazzy-rtabmap-ros" if miss else "", gates=["rtabmap_offline", "rtabmap_live"])
+    robot_localization = bool(f.get("pkg:robot_localization"))
+    rep.add(
+        G,
+        "robot_localization",
+        OK if robot_localization else FAIL,
+        "present" if robot_localization else "missing",
+        fix="sudo apt install ros-jazzy-robot-localization" if not robot_localization else "",
+        gates=["rtabmap_offline"],
+    )
+    fusion_package = bool(f.get("pkg:navsense_fusion"))
+    rep.add(
+        G,
+        "navsense_fusion package",
+        OK if fusion_package else FAIL,
+        "installed" if fusion_package else "not installed in the WSL workspace",
+        fix=(
+            "copy NavSenseHub/navsense_fusion to ~/navsense_ws/src/ and run "
+            "colcon build --packages-select navsense_fusion --symlink-install"
+            if not fusion_package
+            else ""
+        ),
+        gates=["rtabmap_offline"],
+    )
     ws_ok = f.get("ws") == "1"
     rep.add(G, "navsense workspace", OK if ws_ok else FAIL, c["workspace"] + ("" if ws_ok else " (install/setup.bash missing)"),
-            fix="" if ws_ok else "cd ~/navsense_ws && colcon build --packages-select navsense_bridge --symlink-install",
+            fix="" if ws_ok else "build the ROS packages in the configured workspace",
             gates=["rtabmap_offline", "live_ingest"])
-    exes = f.get("exe", "")
-    for exe, stg in (("bridge", "live_ingest"), ("replay", "rtabmap_offline")):
-        has = f.get("pkg:navsense_bridge") and re.search(rf"\b{exe}\b", exes)
-        rep.add(G, f"navsense_bridge '{exe}'", OK if has else FAIL, "installed" if has else "not found",
-                fix="" if has else "extract the latest navsense_bridge.tar.gz into ~/navsense_ws/src and colcon build", gates=[stg])
+    bridge_exes = f.get("bridge_exe", "")
+    has_bridge = f.get("pkg:navsense_bridge") and re.search(r"\bbridge\b", bridge_exes)
+    rep.add(
+        G,
+        "navsense_bridge 'bridge'",
+        OK if has_bridge else FAIL,
+        "installed" if has_bridge else "not found",
+        fix=(
+            "extract the latest navsense_bridge.tar.gz into ~/navsense_ws/src and colcon build"
+            if not has_bridge
+            else ""
+        ),
+        gates=["live_ingest"],
+    )
+    fusion_exes = f.get("fusion_exe", "")
+    for executable in ("session_replay", "wheel_odometry"):
+        installed = bool(
+            f.get("pkg:navsense_fusion")
+            and re.search(rf"\b{executable}\b", fusion_exes)
+        )
+        rep.add(
+            G,
+            f"navsense_fusion '{executable}'",
+            OK if installed else FAIL,
+            "installed" if installed else "not found",
+            fix=(
+                "rebuild navsense_fusion with colcon build --packages-select "
+                "navsense_fusion --symlink-install"
+                if not installed
+                else ""
+            ),
+            gates=["rtabmap_offline"],
+        )
     here = os.path.dirname(os.path.abspath(__file__))
     for fn in ("run_rtabmap.py", "run_rtabmap_offline.sh"):
         p = os.path.join(here, fn)
@@ -466,21 +523,25 @@ def check_ros2(cfg, rep):
     deps = dict(kv.split("=", 1) for kv in f.get("pydeps", "").split(";") if "=" in kv)
     for mod, stg, why in (("av", "live_ingest", "the bridge decodes the phone's H.264 with PyAV"),
                           ("cv2", "rtabmap_offline", "the replay node uses OpenCV"),
-                          ("numpy", "live_ingest", ""), ("yaml", "live_ingest", "")):
+                          ("numpy", "rtabmap_offline", "the replay node processes image arrays"),
+                          ("yaml", "rtabmap_offline", "the replay node reads calibrated camera info")):
         have = deps.get(mod, "-") != "-"
         rep.add(G, f"python3 {mod} (WSL)", OK if have else FAIL, deps.get(mod, "-") if have else "missing " + why,
                 fix="" if have else ("pip install --user --break-system-packages av" if mod == "av" else f"sudo apt install python3-{'opencv' if mod == 'cv2' else mod}"),
                 gates=[stg] if not have else [])
-    d = f.get("daemon", "")
-    rep.add(G, "ROS 2 daemon", OK if "running" in d.lower() and "not" not in d.lower() else FAIL, d or "no answer",
-            fix="ros2 daemon stop; ros2 daemon start   (this exact problem cost us hours once)", gates=base)
-    rep.add(G, "ros2 topic list", OK if f.get("topic_rc") == "0" else FAIL,
-            "works" if f.get("topic_rc") == "0" else f"failed/timed out (rc {f.get('topic_rc')})",
-            fix="restart the daemon: ros2 daemon stop; ros2 daemon start", gates=base)
+    rep.add(
+        G,
+        "ROS 2 daemon",
+        WARN,
+        "not probed; if ROS graph calls hang, start it manually in WSL before building a map",
+        fix="ros2 daemon start",
+    )
     rep.add(G, "GUI (WSLg)", OK if f.get("display") else WARN, f.get("display") or "no DISPLAY/WAYLAND_DISPLAY: rtabmap_viz / rviz2 won't open",
             fix="Windows 11 WSLg should provide it; try wsl --update")
     rep.add(G, "maps folder", OK if f.get("maps") == "1" else WARN, c["maps_dir"], fix="mkdir -p ~/maps")
     for p in ROS_PKGS_OPTIONAL:
+        if p == "navsense_bridge":
+            continue
         rep.add(G, f"optional pkg {p}", OK if f.get(f"pkg:{p}") else WARN, "present" if f.get(f"pkg:{p}") else "missing",
                 fix=f"sudo apt install ros-jazzy-{p.replace('_', '-')}")
     if c.get("check_nav2", True):

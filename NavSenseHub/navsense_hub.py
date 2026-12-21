@@ -125,6 +125,7 @@ def session_info(sdir: Path) -> dict:
     streams = (m or {}).get("streams") or {}
     stages = (m or {}).get("stages") or {}
     cam = ((m or {}).get("calibration") or {}).get("camera") or {}
+    wheel = ((m or {}).get("calibration") or {}).get("wheel") or {}
     da3 = stages.get("depth_da3") or {}
     vlm = stages.get("vlm") or {}
     src = str(meta.get("intrinsics_source", ""))
@@ -139,6 +140,9 @@ def session_info(sdir: Path) -> dict:
         "manifest_ok": m is not None,
         "frames": frames,
         "gyro_verdict": (streams.get("imu") or {}).get("gyro_verdict"),
+        "imu_data": (sdir / "mav0" / "imu0" / "data.csv").is_file(),
+        "encoder_data": (sdir / "encoder.csv").is_file(),
+        "wheel_cal_status": wheel.get("status"),
         "cal_file": cal_file,
         "cal_status": cal_status,
         "depth_count": depth,
@@ -594,6 +598,9 @@ function render(){
     if(!s.manifest_ok)rtR.push('Manifest missing or unreadable');
     if(!hasF)rtR.push('RGB frames missing');
     if(s.depth_count<s.frames||s.depth_count===0)rtR.push('Depth images incomplete or missing');
+    if(!s.imu_data||s.gyro_verdict==='fake'||s.gyro_verdict==='missing')rtR.push('Usable prepared IMU data missing');
+    if(!s.encoder_data)rtR.push('encoder.csv missing');
+    if(!s.cal_file)rtR.push('Calibrated camera_info.yaml missing');
     const rtReady=rtR.length===0;
     let rtc;
     const cx=s.rtabmap_status==='failed'&&s.rtabmap_error==='cancelled from the hub';
@@ -602,7 +609,9 @@ function render(){
     else if(cx)rtc=chip('warn','cancelled');
     else if(s.rtabmap_status==='failed')rtc=chip('bad','last run failed',s.rtabmap_error||'');
     else rtc=chip('mute','no map');
-    const rtCell=`<td>${rtc}<div class="row">${btn(s.rtabmap_db?'Rebuild map':'Build map','rtabmap',s.id,{dis:!rtReady,why:rtR.join('\n'),primary:rtReady&&!s.rtabmap_db})}${s.rtabmap_db?btn('Viewer','rtabmap_viewer',s.id)+btn('Open folder','open_rtabmap',s.id):''}</div></td>`;
+    const rtWarning=s.wheel_cal_status==='calibrated'?'':'Wheel calibration is not marked calibrated; verify m/pulse and effective track width.';
+    const rtWhy=[rtR.join('\n'),rtWarning].filter(Boolean).join('\n')||'Build RGB-D map with wheel and IMU odometry fused through robot_localization.';
+    const rtCell=`<td>${rtc}<div class="row">${btn(s.rtabmap_db?'Rebuild map':'Build map','rtabmap',s.id,{dis:!rtReady,why:rtWhy,primary:rtReady&&!s.rtabmap_db})}${s.rtabmap_db?btn('Viewer','rtabmap_viewer',s.id)+btn('Open folder','open_rtabmap',s.id):''}</div></td>`;
 
     rows.insertAdjacentHTML('beforeend',`<tr>
       <td><span class="sid">${esc(s.id)}</span><div class="mut small">${esc(s.label)}</div><div class="row">${btn('Open folder','open_folder',s.id)}</div></td>
